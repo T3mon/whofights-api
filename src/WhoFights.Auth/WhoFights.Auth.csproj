@@ -13,12 +13,11 @@
 
   <ItemGroup>
     <PackageReference Include="Google.Apis.Auth" Version="1.70.0" />
-    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.12" />
-    <PackageReference Include="Swashbuckle.AspNetCore" Version="10.2.3" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\WhoFights.Data\WhoFights.Data.csproj" />
+    <ProjectReference Include="..\WhoFights.Web\WhoFights.Web.csproj" />
   </ItemGroup>
 
 </Project>

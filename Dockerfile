@@ -4,6 +4,7 @@ WORKDIR /src
 COPY WhoFights.sln .
 COPY src/WhoFights.Api/WhoFights.Api.csproj src/WhoFights.Api/
 COPY src/WhoFights.Data/WhoFights.Data.csproj src/WhoFights.Data/
+COPY src/WhoFights.Web/WhoFights.Web.csproj src/WhoFights.Web/
 RUN dotnet restore src/WhoFights.Api/WhoFights.Api.csproj
 
 COPY src/ src/

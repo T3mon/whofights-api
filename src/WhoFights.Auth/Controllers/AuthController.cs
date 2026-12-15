@@ -1,12 +1,12 @@
-using System.IdentityModel.Tokens.Jwt;
 using System.Net;
-using WhoFights.Auth.Models;
-using WhoFights.Auth.Options;
-using WhoFights.Auth.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
+using WhoFights.Auth.Models;
+using WhoFights.Auth.Options;
+using WhoFights.Auth.Services;
+using WhoFights.Web;
 
 namespace WhoFights.Auth.Controllers;
 
@@ -270,15 +270,9 @@ public class AuthController(
     /// <summary>Returns the signed-in user's identity. Requires a valid <c>Authorization: Bearer</c> token from a prior <c>POST /auth/google</c> call.</summary>
     [HttpGet("me")]
     [Authorize]
-    public IActionResult GetCurrentUser()
-    {
-        return Ok(new CurrentUserDto(CurrentUserId, User.FindFirst(JwtRegisteredClaimNames.Email)?.Value!));
-    }
+    public IActionResult GetCurrentUser() => Ok(new CurrentUserDto(User.GetUserId(), User.GetUserEmail()!));
 
-    // Always read "who is this" from the token's own claims, never from a
-    // request body field - a client can't be trusted to say which account
-    // it's acting as, only the signed JWT can.
-    private string CurrentUserId => User.FindFirst(JwtRegisteredClaimNames.Sub)!.Value;
+    private string CurrentUserId => User.GetUserId();
 
     private async Task SendConfirmationEmailAsync(IdentityUser user, CancellationToken ct)
     {

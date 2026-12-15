@@ -4,24 +4,38 @@ using WhoFights.Data.Models.Domain;
 
 namespace WhoFights.Sync.Services;
 
-// Links a name as a ranking source spells it ("Abusupiyan Magomedov") to one
-// of our fighters, whose names come from Tapology ("Abus Magomedov"). Tries
-// progressively looser comparisons and only accepts a match when exactly one
-// fighter fits - pinning a rank on the wrong Magomedov is worse than showing
-// none, so two fighters sharing a name stay unlinked.
+// Links a ranking source name to one of our Tapology fighters using O(1)
+// indexed buckets across all four match tiers, accepting only unambiguous matches.
 public class FighterNameMatcher
 {
-    private readonly List<(Fighter Fighter, string[] Tokens)> _fighters;
-    private readonly List<(Fighter Fighter, string[] Tokens)> _byAddress;
-    private readonly ILookup<string, Fighter> _byName;
-    private readonly ILookup<string, Fighter> _byLetters;
+    private readonly Dictionary<string, Fighter?> _byName;
+    private readonly Dictionary<string, Fighter?> _byLetters;
+    private readonly Dictionary<(string First, string Second), List<(Fighter Fighter, string[] Tokens)>> _byAddressPrefix;
+    private readonly Dictionary<(int Length, string Surname), List<(Fighter Fighter, string[] Tokens)>> _bySurname;
 
     public FighterNameMatcher(IEnumerable<Fighter> fighters)
     {
-        _fighters = fighters.Select(f => (f, Tokens(f.Name))).Where(x => x.Item2.Length > 0).ToList();
-        _byName = _fighters.ToLookup(x => string.Join(' ', x.Tokens), x => x.Fighter);
-        _byLetters = _fighters.ToLookup(x => string.Concat(x.Tokens), x => x.Fighter);
-        _byAddress = _fighters.Select(x => (x.Fighter, AddressTokens(x.Fighter.TapologyLink))).Where(x => x.Item2.Length >= 2).ToList();
+        var capacity = fighters.TryGetNonEnumeratedCount(out var n) ? n : 64;
+        _byName = new(capacity, StringComparer.Ordinal);
+        _byLetters = new(capacity, StringComparer.Ordinal);
+        _byAddressPrefix = new(capacity);
+        _bySurname = new(capacity);
+
+        foreach (var fighter in fighters)
+        {
+            var tokens = Tokens(fighter.Name);
+            if (tokens.Length == 0) continue;
+
+            AddUnique(_byName, string.Join(' ', tokens), fighter);
+            AddUnique(_byLetters, string.Concat(tokens), fighter);
+
+            if (tokens.Length >= 2)
+                AddBucket(_bySurname, (tokens.Length, tokens[^1]), fighter, tokens);
+
+            var addr = AddressTokens(fighter.TapologyLink);
+            if (addr.Length >= 2)
+                AddBucket(_byAddressPrefix, (addr[0], addr[1]), fighter, addr);
+        }
     }
 
     public Fighter? Match(string name)
@@ -29,55 +43,93 @@ public class FighterNameMatcher
         var tokens = Tokens(name);
         if (tokens.Length == 0) return null;
 
-        // 1. The same name once accents, case and punctuation are ignored ("Natalia Silva" = "Natália Silva").
-        // 2. The same letters, spaced differently ("Su Mudaerji" = "Sumudaerji").
-        // 3. The full name in the fighter's Tapology address, which Tapology spells out even when cards use a
-        //    nickname ("Beatriz Mesquita" = "Bia Mesquita" at .../fighters/12345-beatriz-mesquita). The address can
-        //    run on with the nickname ("abusupiyan-magomedov-abus"), so the name only has to match its start.
-        // 4. The same surname, with a first name that's a short form of the other ("Abus" / "Abusupiyan").
-        return Single(_byName[string.Join(' ', tokens)])
-            ?? Single(_byLetters[string.Concat(tokens)])
-            ?? (tokens.Length >= 2 ? Single(_byAddress.Where(x => StartsWith(x.Tokens, tokens)).Select(x => x.Fighter)) : null)
-            ?? Single(_fighters.Where(x => IsShortForm(x.Tokens, tokens)).Select(x => x.Fighter));
+        if (_byName.TryGetValue(string.Join(' ', tokens), out var hit) && hit is not null) return hit;
+        if (_byLetters.TryGetValue(string.Concat(tokens), out hit) && hit is not null) return hit;
+
+        if (tokens.Length >= 2)
+        {
+            if (_byAddressPrefix.TryGetValue((tokens[0], tokens[1]), out var addr) && Single(addr, tokens, StartsWith) is { } a)
+                return a;
+            if (_bySurname.TryGetValue((tokens.Length, tokens[^1]), out var fam))
+                return Single(fam, tokens, IsShortForm);
+        }
+
+        return null;
     }
 
-    private static Fighter? Single(IEnumerable<Fighter> candidates)
+    private static void AddUnique(Dictionary<string, Fighter?> dict, string key, Fighter fighter)
     {
-        var distinct = candidates.DistinctBy(f => f.Id).Take(2).ToList();
-        return distinct.Count == 1 ? distinct[0] : null;
+        if (!dict.TryGetValue(key, out var existing)) dict[key] = fighter;
+        else if (existing is not null && existing.Id != fighter.Id) dict[key] = null;
     }
 
-    // Same number of names and the same surname; every other name either
-    // equal or one the start of the other, at least three letters long so a
-    // bare initial can't match half the roster.
-    private static bool IsShortForm(string[] a, string[] b) =>
-        a.Length == b.Length && a.Length >= 2
-        && a[^1] == b[^1]
-        && a.Zip(b).SkipLast(1).All(p => p.First == p.Second
-            || (Math.Min(p.First.Length, p.Second.Length) >= 3
-                && (p.First.StartsWith(p.Second, StringComparison.Ordinal) || p.Second.StartsWith(p.First, StringComparison.Ordinal))));
+    private static void AddBucket<TKey>(Dictionary<TKey, List<(Fighter, string[])>> dict, TKey key, Fighter fighter, string[] tokens)
+        where TKey : notnull =>
+        (dict.TryGetValue(key, out var list) ? list : dict[key] = []).Add((fighter, tokens));
 
-    private static bool StartsWith(string[] tokens, string[] prefix) =>
-        tokens.Length >= prefix.Length && tokens.Take(prefix.Length).SequenceEqual(prefix);
+    private static Fighter? Single(List<(Fighter Fighter, string[] Tokens)> candidates, string[] query, Func<string[], string[], bool> predicate)
+    {
+        Fighter? found = null;
+        foreach (var (fighter, tokens) in candidates)
+        {
+            if (!predicate(tokens, query)) continue;
+            if (found is null) found = fighter;
+            else if (found.Id != fighter.Id) return null;
+        }
+        return found;
+    }
 
-    // ".../fightcenter/fighters/30204-abusupiyan-magomedov-abus" -> ["abusupiyan", "magomedov", "abus"]. Empty for
-    // addresses that are just the id.
+    private static bool IsShortForm(string[] a, string[] b)
+    {
+        for (int i = 0; i < a.Length - 1; i++)
+        {
+            if (a[i] == b[i]) continue;
+            if (Math.Min(a[i].Length, b[i].Length) < 3) return false;
+            if (!a[i].StartsWith(b[i], StringComparison.Ordinal) && !b[i].StartsWith(a[i], StringComparison.Ordinal)) return false;
+        }
+        return true;
+    }
+
+    private static bool StartsWith(string[] tokens, string[] prefix)
+    {
+        if (tokens.Length < prefix.Length) return false;
+        for (int i = 2; i < prefix.Length; i++)
+            if (tokens[i] != prefix[i]) return false;
+        return true;
+    }
+
     private static string[] AddressTokens(string link)
     {
-        var path = link.TrimEnd('/');
-        var slug = path[(path.LastIndexOf('/') + 1)..].TrimStart("0123456789".ToCharArray());
-        return Tokens(slug);
+        var span = link.AsSpan().TrimEnd('/');
+        var slug = span[(span.LastIndexOf('/') + 1)..];
+        int i = 0;
+        while (i < slug.Length && (uint)(slug[i] - '0') <= 9) i++;
+        return i < slug.Length ? Tokens(slug[i..]) : [];
     }
 
-    // "Lone'er Kavanagh" -> ["loneer", "kavanagh"], "Jean-Luc" -> ["jean", "luc"], "Á" -> "a".
-    private static string[] Tokens(string name)
+    private static string[] Tokens(ReadOnlySpan<char> name)
     {
         var sb = new StringBuilder(name.Length);
-        foreach (var c in name.Normalize(NormalizationForm.FormD))
+        bool isAscii = true;
+        foreach (var c in name) if (c > 127) { isAscii = false; break; }
+
+        if (isAscii)
         {
-            if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark) continue;
-            if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
-            else if (char.IsWhiteSpace(c) || c == '-') sb.Append(' ');
+            foreach (var c in name)
+            {
+                if ((uint)(c - 'A') <= 25) sb.Append((char)(c | 32));
+                else if ((uint)(c - 'a') <= 25 || (uint)(c - '0') <= 9) sb.Append(c);
+                else if (c is ' ' or '-' or '\t' or '\r' or '\n') sb.Append(' ');
+            }
+        }
+        else
+        {
+            foreach (var c in name.ToString().Normalize(NormalizationForm.FormD))
+            {
+                if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark) continue;
+                if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
+                else if (char.IsWhiteSpace(c) || c == '-') sb.Append(' ');
+            }
         }
         return sb.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries);
     }

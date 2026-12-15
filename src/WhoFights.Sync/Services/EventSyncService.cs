@@ -1,8 +1,8 @@
 using System.Globalization;
+using Microsoft.EntityFrameworkCore;
 using WhoFights.Data;
 using WhoFights.Data.Models.Domain;
 using WhoFights.Sync.Firestore;
-using Microsoft.EntityFrameworkCore;
 
 namespace WhoFights.Sync.Services;
 
@@ -17,27 +17,50 @@ public class EventSyncService(ApplicationDbContext db, ILogger<EventSyncService>
     {
         int created = 0, updated = 0, skipped = 0;
 
-        var promotions = await db.Promotions.ToDictionaryAsync(p => p.Code, ct);
-        var fighters = await db.Fighters.ToDictionaryAsync(f => f.Id, ct);
-        var existingEvents = await db.Events.Include(e => e.Bouts).ToDictionaryAsync(e => e.TapologySlug, ct);
+        // Parse dates once up front and sort oldest card first, so a fighter on
+        // several cards ends up with the record from their newest one.
+        var parsedEvents = new List<(TapologyEventDto Dto, DateTimeOffset StartsAt)>(events.Count);
+        var incomingSlugs = new HashSet<string>(events.Count, StringComparer.Ordinal);
+        var incomingFighterIds = new HashSet<long>();
 
-        // Oldest card first, so a fighter on several cards ends up with the
-        // record from their newest one - each card lists the record as it
-        // stood going into that fight.
-        foreach (var dto in events.OrderBy(e => SortDate(e.Date)))
+        foreach (var dto in events)
         {
-            DateTimeOffset startsAt;
-            try
+            if (!TryParseTapologyDate(dto.Date, out var startsAt))
             {
-                startsAt = ParseTapologyDate(dto.Date);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Skipping event {Slug}: unparseable date '{Date}'", dto.Slug, dto.Date);
+                logger.LogWarning("Skipping event {Slug}: unparseable date '{Date}'", dto.Slug, dto.Date);
                 skipped++;
                 continue;
             }
 
+            parsedEvents.Add((dto, startsAt));
+            incomingSlugs.Add(dto.Slug);
+            foreach (var fight in dto.Fights)
+            {
+                if (ParseFighterId(fight.FighterA.Link) is { } idA) incomingFighterIds.Add(idA);
+                if (ParseFighterId(fight.FighterB.Link) is { } idB) incomingFighterIds.Add(idB);
+            }
+        }
+
+        if (parsedEvents.Count == 0)
+            return new EventSyncResult(0, 0, skipped);
+
+        parsedEvents.Sort((a, b) => a.StartsAt.CompareTo(b.StartsAt));
+
+        var slugList = incomingSlugs.ToList();
+        var fighterIdList = incomingFighterIds.ToList();
+
+        var promotions = await db.Promotions.ToDictionaryAsync(p => p.Code, ct);
+        var fighters = fighterIdList.Count > 0
+            ? await db.Fighters.Where(f => fighterIdList.Contains(f.Id)).ToDictionaryAsync(f => f.Id, ct)
+            : [];
+        var existingEvents = await db.Events
+            .Where(e => slugList.Contains(e.TapologySlug))
+            .ToDictionaryAsync(e => e.TapologySlug, ct);
+
+        var updatedEventIds = new List<int>();
+
+        foreach (var (dto, startsAt) in parsedEvents)
+        {
             if (!promotions.TryGetValue(dto.Organization, out var promotion))
             {
                 promotion = new Promotion { Code = dto.Organization, Name = dto.FullOrganization };
@@ -54,12 +77,7 @@ public class EventSyncService(ApplicationDbContext db, ILogger<EventSyncService>
             }
             else
             {
-                // Simplest correct way to reflect card changes (added/removed/
-                // reordered bouts) is to drop and rebuild them each sync,
-                // rather than diffing - event counts are small enough that
-                // this costs nothing.
-                db.Bouts.RemoveRange(eventEntity.Bouts);
-                eventEntity.Bouts.Clear();
+                updatedEventIds.Add(eventEntity.Id);
                 updated++;
             }
 
@@ -88,7 +106,17 @@ public class EventSyncService(ApplicationDbContext db, ILogger<EventSyncService>
             }
         }
 
-        await db.SaveChangesAsync(ct);
+        await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            if (updatedEventIds.Count > 0)
+            {
+                await db.Bouts.Where(b => updatedEventIds.Contains(b.EventId)).ExecuteDeleteAsync(ct);
+            }
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+        });
+
         return new EventSyncResult(created, updated, skipped);
     }
 
@@ -114,42 +142,37 @@ public class EventSyncService(ApplicationDbContext db, ILogger<EventSyncService>
     // ".../fighters/239144-arlind-berisha" -> 239144
     private static long? ParseFighterId(string link)
     {
-        var slug = link.TrimEnd('/').Split('/').Last();
-        var idPart = slug.Split('-', 2)[0];
-        return long.TryParse(idPart, out var id) ? id : null;
+        var span = link.AsSpan().TrimEnd('/');
+        var slug = span[(span.LastIndexOf('/') + 1)..];
+        var dash = slug.IndexOf('-');
+        var idPart = dash >= 0 ? slug[..dash] : slug;
+        return long.TryParse(idPart, NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : null;
     }
 
-    // "Saturday 09.08.2026 at 07:00 PM ET" -> a real DateTimeOffset.
-    // Tapology always normalizes to US Eastern time.
-    // Unparseable dates sort last; the loop skips those events anyway.
-    private static DateTimeOffset SortDate(string raw)
+    // "Saturday 09.08.2026 at 07:00 PM ET" -> UTC DateTimeOffset.
+    private static bool TryParseTapologyDate(string raw, out DateTimeOffset result)
     {
-        try
-        {
-            return ParseTapologyDate(raw);
-        }
-        catch (Exception)
-        {
-            return DateTimeOffset.MaxValue;
-        }
-    }
+        var span = raw.AsSpan().Trim();
+        if (span.EndsWith(" ET", StringComparison.OrdinalIgnoreCase))
+            span = span[..^3].TrimEnd();
 
-    private static DateTimeOffset ParseTapologyDate(string raw)
-    {
-        var withoutTz = raw.Replace(" ET", "", StringComparison.OrdinalIgnoreCase).Trim();
-        var withoutWeekday = withoutTz[(withoutTz.IndexOf(' ') + 1)..]; // "09.08.2026 at 07:00 PM"
+        var space = span.IndexOf(' ');
+        if (space < 0)
+        {
+            result = default;
+            return false;
+        }
 
-        var parsed = DateTime.ParseExact(
-            withoutWeekday,
-            "MM.dd.yyyy 'at' hh:mm tt",
-            CultureInfo.InvariantCulture);
+        var withoutWeekday = span[(space + 1)..];
+        if (!DateTime.TryParseExact(withoutWeekday, "MM.dd.yyyy 'at' hh:mm tt", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
+        {
+            result = default;
+            return false;
+        }
 
         var offset = EasternTimeZone.GetUtcOffset(parsed);
-
-        // Postgres' "timestamp with time zone" always stores UTC internally
-        // and Npgsql requires the DateTimeOffset we hand it to already be
-        // UTC (offset 0) - converting here keeps that invariant everywhere.
-        return new DateTimeOffset(parsed, offset).ToUniversalTime();
+        result = new DateTimeOffset(parsed, offset).ToUniversalTime();
+        return true;
     }
 
     private static TimeZoneInfo ResolveEasternTimeZone()
