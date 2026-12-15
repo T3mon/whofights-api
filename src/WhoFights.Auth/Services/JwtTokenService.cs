@@ -1,40 +1,36 @@
-using System.IdentityModel.Tokens.Jwt;
-using System.Security.Claims;
 using System.Text;
-using WhoFights.Data;
-using WhoFights.Data.Options;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
+using WhoFights.Data.Options;
 
 namespace WhoFights.Auth.Services;
 
-// Mints the token the frontend attaches to API requests. Any service that
-// knows SigningKey can verify one of these independently - no shared
-// session store, no call back to this service to ask "is this still
-// valid?" (see JwtOptions for why that matters across separate services).
+// Mints the JWT attached to API requests. Singleton so signing credentials and handler are created once.
 public class JwtTokenService(JwtOptions options)
 {
+    private readonly SigningCredentials _credentials = new(
+        new SymmetricSecurityKey(Encoding.UTF8.GetBytes(options.SigningKey)),
+        SecurityAlgorithms.HmacSha256);
+
+    private readonly JsonWebTokenHandler _handler = new() { SetDefaultTimesOnTokenCreation = false };
+
     public (string Token, DateTimeOffset ExpiresAt) CreateToken(IdentityUser user)
     {
         var expiresAt = DateTimeOffset.UtcNow.AddDays(options.LifetimeDays);
-
-        var claims = new[]
+        var token = _handler.CreateToken(new SecurityTokenDescriptor
         {
-            new Claim(JwtRegisteredClaimNames.Sub, user.Id),
-            new Claim(JwtRegisteredClaimNames.Email, user.Email ?? ""),
-            new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString()),
-        };
-
-        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(options.SigningKey));
-        var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
-
-        var token = new JwtSecurityToken(
-            issuer: options.Issuer,
-            audience: options.Audience,
-            claims: claims,
-            expires: expiresAt.UtcDateTime,
-            signingCredentials: credentials);
-
-        return (new JwtSecurityTokenHandler().WriteToken(token), expiresAt);
+            Issuer = options.Issuer,
+            Audience = options.Audience,
+            Expires = expiresAt.UtcDateTime,
+            SigningCredentials = _credentials,
+            Claims = new Dictionary<string, object>(3)
+            {
+                [JwtRegisteredClaimNames.Sub] = user.Id,
+                [JwtRegisteredClaimNames.Email] = user.Email ?? "",
+                [JwtRegisteredClaimNames.Jti] = Guid.NewGuid().ToString(),
+            },
+        });
+        return (token, expiresAt);
     }
 }

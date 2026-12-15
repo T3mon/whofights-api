@@ -1,10 +1,10 @@
-using System.IdentityModel.Tokens.Jwt;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using WhoFights.Api.Models.Api;
 using WhoFights.Data;
 using WhoFights.Data.Models.Domain;
+using WhoFights.Web;
 
 namespace WhoFights.Api.Controllers.Api;
 
@@ -16,16 +16,13 @@ public class MeController(ApplicationDbContext db) : ControllerBase
 {
     private const string SubSeriesSeparator = "::";
 
-    // Identity always comes from the token, never from the request - a client
-    // can't be trusted to say whose follows it is editing.
-    private string CurrentUserId => User.FindFirst(JwtRegisteredClaimNames.Sub)!.Value;
-
     /// <summary>The promotions (and sub-series) this user tracks.</summary>
     [HttpGet("follows")]
     public async Task<ActionResult<PromotionFollowsDto>> GetFollows(CancellationToken ct)
     {
-        var userId = CurrentUserId;
+        var userId = User.GetUserId();
         var keys = await db.UserFollows
+            .AsNoTracking()
             .Where(f => f.UserId == userId && f.PromotionId != null)
             .Select(f => new { f.Promotion!.Code, f.SubSeries })
             .ToListAsync(ct);
@@ -40,8 +37,11 @@ public class MeController(ApplicationDbContext db) : ControllerBase
     [HttpPut("follows")]
     public async Task<ActionResult<PromotionFollowsDto>> PutFollows(PromotionFollowsDto request, CancellationToken ct)
     {
-        var userId = CurrentUserId;
-        var promotionIdsByCode = await db.Promotions.ToDictionaryAsync(p => p.Code, p => p.Id, ct);
+        var userId = User.GetUserId();
+        var promotionIdsByCode = await db.Promotions
+            .AsNoTracking()
+            .Select(p => new { p.Code, p.Id })
+            .ToDictionaryAsync(p => p.Code, p => p.Id, ct);
 
         var wanted = request.PromotionKeys
             .Select(ParseKey)
@@ -49,18 +49,22 @@ public class MeController(ApplicationDbContext db) : ControllerBase
             .Distinct()
             .ToList();
 
-        var existing = await db.UserFollows
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await db.UserFollows
             .Where(f => f.UserId == userId && f.PromotionId != null)
-            .ToListAsync(ct);
+            .ExecuteDeleteAsync(ct);
 
-        db.RemoveRange(existing);
-        db.AddRange(wanted.Select(k => new UserFollow
+        if (wanted.Count > 0)
         {
-            UserId = userId,
-            PromotionId = promotionIdsByCode[k.Code],
-            SubSeries = k.SubSeries,
-        }));
-        await db.SaveChangesAsync(ct);
+            db.AddRange(wanted.Select(k => new UserFollow
+            {
+                UserId = userId,
+                PromotionId = promotionIdsByCode[k.Code],
+                SubSeries = k.SubSeries,
+            }));
+            await db.SaveChangesAsync(ct);
+        }
+        await tx.CommitAsync(ct);
 
         return Ok(new PromotionFollowsDto(wanted.Select(k => ToKey(k.Code, k.SubSeries)).ToList()));
     }

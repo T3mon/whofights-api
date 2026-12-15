@@ -1,6 +1,6 @@
-using System.IdentityModel.Tokens.Jwt;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using WhoFights.Web;
 
 namespace WhoFights.Api.Controllers.Api;
 
@@ -8,9 +8,6 @@ namespace WhoFights.Api.Controllers.Api;
 [Route("api/health")]
 public class HealthController(IWebHostEnvironment env) : ControllerBase
 {
-    // Version bumped by hand on each change - useful for eyeballing which
-    // deploy is actually live on a given environment (Render's own logs
-    // show this too, but this is a one-glance check without leaving the API).
     private const string Version = "v1";
 
     [HttpGet]
@@ -28,10 +25,5 @@ public class HealthController(IWebHostEnvironment env) : ControllerBase
     /// </summary>
     [HttpGet("whoami")]
     [Authorize]
-    public IActionResult WhoAmI()
-    {
-        var id = User.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
-        var email = User.FindFirst(JwtRegisteredClaimNames.Email)?.Value;
-        return Ok(new { id, email });
-    }
+    public IActionResult WhoAmI() => Ok(new { id = User.GetUserId(), email = User.GetUserEmail() });
 }

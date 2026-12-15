@@ -13,25 +13,26 @@ public record RankingSyncResult(int Saved, int Rejected, int Removed, int Entrie
 // match is unambiguous (see FighterNameMatcher).
 public class RankingSyncService(ApplicationDbContext db, ILogger<RankingSyncService> logger)
 {
-    // A list the scraper hasn't refreshed for this long is no longer
-    // published (a division dropped from the source page) and goes. Long
-    // enough that a few days of a broken source keep showing the last good
-    // version instead.
     private static readonly TimeSpan RetireAfter = TimeSpan.FromDays(14);
 
     public async Task<RankingSyncResult> SyncAsync(IReadOnlyList<RankingListDto> lists, CancellationToken ct = default)
     {
-        // An empty fetch means something upstream broke (rules, outage), not
-        // that every ranking vanished overnight - keep what we have.
         if (lists.Count == 0)
         {
             logger.LogWarning("Ranking sync: Firestore returned no rankings, keeping the existing ones");
             return new RankingSyncResult(0, 0, 0, 0, 0);
         }
 
-        var matcher = new FighterNameMatcher(await db.Fighters.AsNoTracking().ToListAsync(ct));
-        var existing = await db.RankingLists.Include(l => l.Entries).ToDictionaryAsync(l => l.Id, ct);
+        // Only project the columns FighterNameMatcher needs.
+        var fighters = await db.Fighters
+            .AsNoTracking()
+            .Select(f => new Fighter { Id = f.Id, Name = f.Name, TapologyLink = f.TapologyLink })
+            .ToListAsync(ct);
+        var matcher = new FighterNameMatcher(fighters);
+
+        var existing = await db.RankingLists.ToDictionaryAsync(l => l.Id, ct);
         var now = DateTimeOffset.UtcNow;
+        var replacedListIds = new List<string>();
         int saved = 0, rejected = 0, entries = 0, linked = 0;
 
         foreach (var dto in lists)
@@ -50,8 +51,7 @@ public class RankingSyncService(ApplicationDbContext db, ILogger<RankingSyncServ
             }
             else
             {
-                db.RankingEntries.RemoveRange(list.Entries);
-                list.Entries.Clear();
+                replacedListIds.Add(list.Id);
             }
 
             list.Sport = dto.Sport;
@@ -62,10 +62,7 @@ public class RankingSyncService(ApplicationDbContext db, ILogger<RankingSyncServ
             list.SourceRevision = dto.SourceRevision;
             list.SyncedAt = now;
 
-            var incoming = dto.Champions.Select(f => (RankingPosition.Champion, f))
-                .Concat(dto.Ranked.Select(f => (RankingPosition.Ranked, f)))
-                .Concat(dto.TopRated is { } top ? [(RankingPosition.TopRated, top)] : []);
-            foreach (var (position, fighter) in incoming)
+            void AddEntry(RankingPosition position, RankedFighterDto fighter)
             {
                 var match = matcher.Match(fighter.Name);
                 list.Entries.Add(new RankingEntry
@@ -83,33 +80,48 @@ public class RankingSyncService(ApplicationDbContext db, ILogger<RankingSyncServ
                 if (match is not null) linked++;
             }
 
+            foreach (var c in dto.Champions) AddEntry(RankingPosition.Champion, c);
+            foreach (var r in dto.Ranked) AddEntry(RankingPosition.Ranked, r);
+            if (dto.TopRated is { } top) AddEntry(RankingPosition.TopRated, top);
+
             saved++;
         }
 
         var retired = existing.Values.Where(l => now - l.SyncedAt > RetireAfter).ToList();
         db.RankingLists.RemoveRange(retired);
 
-        await db.SaveChangesAsync(ct);
+        await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            if (replacedListIds.Count > 0)
+            {
+                await db.RankingEntries.Where(e => replacedListIds.Contains(e.RankingListId)).ExecuteDeleteAsync(ct);
+            }
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+        });
+
         return new RankingSyncResult(saved, rejected, retired.Count, entries, linked);
     }
 
-    // The scraper validates too; this is the last line before the site shows
-    // it. Ties are legitimate (3, 3, 5) - the UFC's own rankings have them.
+    // Ties are legitimate (3, 3, 5) - the UFC's own rankings have them.
     private static string? Problem(RankingListDto dto)
     {
         if (dto.Ranked.Count == 0 && dto.Champions.Count == 0) return "no fighters";
 
+        var seen = new HashSet<string>(dto.Ranked.Count, StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < dto.Ranked.Count; i++)
         {
-            var rank = dto.Ranked[i].Rank;
+            var fighter = dto.Ranked[i];
+            var rank = fighter.Rank;
             var previous = i == 0 ? null : dto.Ranked[i - 1].Rank;
             if (rank != i + 1 && (previous is null || rank != previous))
-            {
                 return $"rank {rank?.ToString() ?? "missing"} at position {i + 1}";
-            }
+
+            if (!seen.Add(fighter.Name))
+                return $"{fighter.Name} is ranked twice";
         }
 
-        var duplicate = dto.Ranked.GroupBy(f => f.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1);
-        return duplicate is null ? null : $"{duplicate.Key} is ranked twice";
+        return null;
     }
 }
